@@ -1,0 +1,13 @@
+[package]
+name = "raw-quic"
+version = "0.1.0"
+edition = "2021"
+
+# No QUIC or TLS library: only hash, cipher and curve primitives.
+[dependencies]
+hkdf = "0.12"
+sha2 = "0.10"
+aes = "0.8"
+aes-gcm = "0.10"
+x25519-dalek = "2"
+getrandom = "0.2"

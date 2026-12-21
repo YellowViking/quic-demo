@@ -1,0 +1,875 @@
+<title>How QUIC works</title>
+<meta name="claude:search" content="An illustrated explainer of the QUIC transport protocol. It compares the TCP+TLS handshake with QUIC 1-RTT and 0-RTT on a shared time scale, lets you drop a packet to see head-of-line blocking in TCP versus QUIC streams, diagrams a QUIC packet inside a UDP datagram, and ends with a Rust sample using the quinn crate. Networking tutorial, HTTP/3, RFC 9000.">
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=IBM+Plex+Sans:wght@400;500;600;700&display=swap">
+<style>
+/* Layout: one reading column; figures break out to the full wrapper width. */
+:root{
+  --bg:#f2f4f7; --surface:#ffffff; --ink:#17212c; --muted:#566475; --rule:#d3dae3;
+  --accent:#0f6fb8; --s1:#2f7fd1; --s2:#a86c00; --s3:#8a55d7; --loss:#c93636; --on-fill:#ffffff; --h3:#0b7a55;
+  --sans:"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,Consolas,Menlo,monospace;
+}
+@media (prefers-color-scheme: dark){ :root:not([data-theme="light"]){
+  --bg:#0f151c; --surface:#18212b; --ink:#e3e9f0; --muted:#94a2b2; --rule:#2c3846;
+  --accent:#5ab1ee; --s1:#5aa2ea; --s2:#e0a534; --s3:#ad84ee; --loss:#ee6a6a; --on-fill:#0f151c; --h3:#4fcf9f; color-scheme:dark } }
+:root[data-theme="dark"]{
+  --bg:#0f151c; --surface:#18212b; --ink:#e3e9f0; --muted:#94a2b2; --rule:#2c3846;
+  --accent:#5ab1ee; --s1:#5aa2ea; --s2:#e0a534; --s3:#ad84ee; --loss:#ee6a6a; --on-fill:#0f151c; --h3:#4fcf9f; color-scheme:dark }
+
+body{background:var(--bg);color:var(--ink);font:16px/1.6 var(--sans)}
+.wrap{max-width:60rem;margin:0 auto;padding-block:2.5rem 4rem;
+  padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));
+  display:flex;flex-direction:column;gap:3.5rem}
+section,header{display:flex;flex-direction:column;gap:1rem;min-width:0}
+h1,h2,h3,p,figure,ul{margin:0}
+h1{font-size:2.6rem;line-height:1.1;font-weight:700;letter-spacing:-.02em;text-wrap:balance}
+h2{font-size:1.5rem;line-height:1.2;font-weight:600;text-wrap:balance}
+p,ul{max-width:65ch}
+ul{padding-left:1.2rem;display:flex;flex-direction:column;gap:.5rem}
+.eyebrow{font:500 .75rem var(--mono);letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.lede{font-size:1.15rem}
+code,.mono{font-family:var(--mono);font-size:.9em}
+figure{display:flex;flex-direction:column;gap:.75rem;min-width:0}
+figcaption{color:var(--muted);font-size:.875rem;max-width:65ch}
+button{font:500 .8rem var(--mono);color:var(--ink);background:var(--surface);border:1px solid var(--rule);
+  border-radius:4px;padding:.4rem .75rem;cursor:pointer}
+button:hover{border-color:var(--accent)}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+
+/* handshake */
+.hs{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:1rem}
+.hs-panel{background:var(--surface);border:1px solid var(--rule);border-radius:6px;padding:1rem .75rem;
+  display:flex;flex-direction:column;gap:.5rem;min-width:0}
+.hs-panel h3{font-size:1rem;font-weight:600}
+.hs-panel .sub{font:400 .75rem var(--mono);color:var(--muted)}
+.hs-panel svg{width:100%;max-width:19rem;height:auto;align-self:center;color:var(--ink)}
+.hs-sum{border-top:1px solid var(--rule);padding-top:.6rem;font-size:.85rem;color:var(--muted)}
+.hs-sum b{display:block;font:600 1.5rem var(--mono);color:var(--accent);font-variant-numeric:tabular-nums}
+svg text{font-family:var(--mono);font-size:10.5px;fill:currentColor}
+svg .dim{fill:var(--muted)} svg .grid{stroke:var(--rule)} svg .life{stroke:var(--muted)}
+svg .app{color:var(--accent)} svg .app text{font-weight:600}
+svg .bar{fill:var(--accent);opacity:.22} svg .dot{fill:var(--accent)}
+@keyframes appear{from{opacity:0}}
+.playing .msg{animation:appear .45s both;animation-delay:calc(var(--d)*.9s)}
+@media (max-width:720px){.hs{grid-template-columns:1fr}}
+@media (prefers-reduced-motion:reduce){.playing .msg{animation:none}}
+
+/* head-of-line */
+.hol{background:var(--surface);border:1px solid var(--rule);border-radius:6px;padding:1rem .75rem;
+  display:flex;flex-direction:column;gap:1.1rem}
+.hol-block{display:flex;flex-direction:column;gap:3px}
+.hol-title{font-weight:600;font-size:.95rem;display:flex;flex-wrap:wrap;gap:.25rem .75rem;align-items:baseline;margin-bottom:.3rem}
+.hol-title span{font:400 .78rem var(--mono);color:var(--muted)}
+.row{display:grid;grid-template-columns:3.4rem repeat(13,minmax(0,1fr));gap:3px;align-items:stretch}
+.row>.lab{font:500 .7rem var(--mono);color:var(--muted);align-self:center}
+.cell{height:26px;border-radius:3px;display:flex;gap:2px;min-width:0}
+.cell.track{background:color-mix(in srgb,var(--rule) 45%,transparent)}
+.cell.blocked{background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--loss) 30%,transparent) 0 4px,transparent 4px 8px)}
+.chunk{flex:1;border-radius:3px;min-width:0}
+.pkt{all:unset;box-sizing:border-box;height:26px;border-radius:3px;cursor:pointer;display:grid;place-items:center;
+  font:600 .7rem var(--mono);color:var(--on-fill);min-width:0}
+.pkt:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.pkt.lost{background:transparent!important;color:var(--loss);border:1.5px dashed var(--loss)}
+.pkt.retx{box-shadow:inset 0 0 0 2px var(--surface),0 0 0 1.5px var(--loss)}
+.s0{background:var(--s1)} .s1{background:var(--s2)} .s2{background:var(--s3)}
+.verdict{font-size:.85rem;color:var(--muted);margin-top:.3rem}
+.verdict b{color:var(--ink)}
+.key{display:flex;flex-wrap:wrap;gap:.4rem 1.2rem;font-size:.8rem;color:var(--muted)}
+.key i{display:inline-block;width:14px;height:14px;border-radius:3px;vertical-align:-2px;margin-right:.35rem}
+
+/* packet anatomy */
+.scroll{overflow-x:auto}
+.dgram{display:flex;gap:4px;min-width:44rem;font-size:.8rem;border:1px solid var(--rule);border-radius:6px;padding:.6rem;
+  background:var(--surface);align-items:stretch}
+.box{display:flex;flex-direction:column;gap:4px;min-width:0}
+.box>.cap{font:500 .68rem var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+.inner{display:flex;gap:4px;flex:1}
+.seg{border:1px solid var(--rule);border-radius:3px;padding:.45rem .55rem;display:flex;flex-direction:column;justify-content:center;
+  font-weight:500;line-height:1.25}
+.seg small{font:400 .7rem var(--mono);color:var(--muted)}
+.seg.enc{background:color-mix(in srgb,var(--accent) 14%,transparent);border-color:color-mix(in srgb,var(--accent) 45%,transparent)}
+.seg.masked{border-style:dashed;border-color:var(--accent)}
+.grow{flex:1}
+
+/* packet walkthrough */
+.observed{background:var(--surface);border:1px solid var(--rule);border-radius:6px;padding:.75rem 1rem;font:400 .8rem/1.6 var(--mono);overflow-x:auto;white-space:pre}
+.flow{display:flex;flex-direction:column;gap:1rem}
+.dg{width:min(100%,47rem);background:var(--surface);border:1px solid var(--rule);border-radius:6px;padding:1rem;
+  display:flex;flex-direction:column;gap:.9rem;min-width:0}
+.dg.s2c{align-self:flex-end}
+.dg-head{display:flex;flex-wrap:wrap;gap:.2rem 1rem;align-items:baseline;justify-content:space-between}
+.dg-head h3{font-size:1rem;font-weight:600}
+.dg-head span{font:500 .75rem var(--mono);color:var(--muted)}
+.dg.c2s .dg-head span b{color:var(--accent)} .dg.s2c .dg-head span b{color:var(--s3)}
+.pk{border-top:1px solid var(--rule);padding-top:.8rem;display:flex;flex-direction:column;gap:.5rem}
+.pk-name{font:600 .8rem var(--mono)} .pk-name small{font-weight:400;color:var(--muted)}
+.bytes,.frames{display:flex;flex-wrap:wrap;gap:4px}
+.by{display:flex;flex-direction:column;border:1px solid var(--rule);border-radius:3px;padding:.2rem .45rem;font:500 .75rem var(--mono);line-height:1.35}
+.by small{font-weight:400;font-size:.66rem;color:var(--muted)}
+.seg.h3,.layer.h3{background:color-mix(in srgb,var(--h3) 12%,transparent);border-color:var(--h3)}
+.h3tag{font:600 .62rem var(--mono);font-style:normal;letter-spacing:.06em;color:var(--h3)}
+.h3doc{border-top:1px solid var(--h3);padding-top:.6rem;display:flex;flex-direction:column;gap:.6rem}
+.h3doc h4{color:var(--h3)}
+.layers{min-width:38rem;background:var(--surface);border:1px solid var(--rule);border-radius:6px;padding:.75rem;font-size:.8rem}
+.layer{border:1px solid var(--rule);border-radius:4px;padding:.5rem .6rem;display:flex;flex-direction:column;gap:.45rem}
+.layer>.cap{font:500 .7rem var(--mono);color:var(--muted)}
+.layer>.cap b{color:var(--ink);font-weight:600}
+.layer.h3>.cap b{color:var(--h3)}
+.chip{text-align:left;cursor:pointer;color:var(--ink)}
+.chip[aria-expanded="true"]{border-color:var(--accent);box-shadow:inset 0 0 0 1px var(--accent)}
+.by .var{font:500 .62rem var(--mono);font-style:normal;color:var(--accent);letter-spacing:.04em;text-transform:uppercase}
+.doc{border:1px solid var(--accent);border-radius:4px;padding:.75rem .9rem;font-size:.85rem;display:flex;flex-direction:column;gap:.6rem;overflow-x:auto}
+.doc h4{margin:0;font-size:.95rem;font-weight:600}
+.doc p{margin:0}
+.doc-size{font:500 .75rem var(--mono);color:var(--accent)}
+.doc table{min-width:0;width:auto;font-size:.8rem}
+.doc th,.doc td{padding:.3rem .9rem .3rem 0}
+.doc td:first-child{font-family:var(--mono);font-weight:500}
+.hint{font-size:.875rem;color:var(--muted)}
+.wire{font:400 .75rem/1.5 var(--mono);overflow-wrap:anywhere;color:var(--muted)}
+.wire small{display:block;font-size:.66rem}
+.frames .seg{font-size:.8rem;max-width:100%}
+.rx{font-size:.875rem;border-top:1px solid var(--rule);padding-top:.8rem}
+.rx strong{display:block;font:500 .72rem var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted);margin-bottom:.35rem}
+.rx ol{margin:0;padding-left:1.2rem;display:flex;flex-direction:column;gap:.3rem}
+
+/* dns over quic */
+.doq{display:flex;flex-direction:column;gap:.5rem;min-width:40rem;background:var(--surface);border:1px solid var(--rule);
+  border-radius:6px;padding:.75rem;font-size:.8rem}
+.doq-row{display:grid;grid-template-columns:5.5rem 1fr 1fr;gap:.5rem;align-items:stretch}
+.doq-row>.lab{font:500 .72rem var(--mono);color:var(--muted);align-self:center}
+.doq-msg{display:flex;gap:4px;align-items:stretch}
+.doq-msg .dir{font:500 .72rem var(--mono);color:var(--muted);align-self:center;white-space:nowrap}
+.fin{border-style:dashed}
+table{border-collapse:collapse;font-size:.85rem;min-width:38rem;width:100%}
+th,td{text-align:left;padding:.5rem .75rem;border-bottom:1px solid var(--rule);vertical-align:top}
+th{font:500 .72rem var(--mono);letter-spacing:.06em;text-transform:uppercase;color:var(--muted)}
+td:first-child{font-weight:600;white-space:nowrap}
+tr.hl td{background:color-mix(in srgb,var(--accent) 10%,transparent)}
+
+/* code */
+.code{background:var(--surface);border:1px solid var(--rule);border-radius:6px;min-width:0}
+.code-head{display:flex;justify-content:space-between;align-items:center;gap:1rem;padding:.5rem .75rem;border-bottom:1px solid var(--rule);
+  font:500 .78rem var(--mono);color:var(--muted)}
+pre{margin:0;padding:1rem;overflow-x:auto;font:400 .8rem/1.55 var(--mono);tab-size:4}
+</style>
+
+<div class="wrap">
+<header>
+  <div class="eyebrow">RFC 9000 · transport over UDP</div>
+  <h1>How QUIC works</h1>
+  <p class="lede">QUIC is a transport protocol that does TCP's job (reliable, ordered, congestion-controlled delivery) on top of UDP. It folds TLS 1.3 into its own handshake and gives every stream its own ordering. HTTP/3 is HTTP running on QUIC.</p>
+  <p>Three design choices explain most of it: a combined handshake, independent streams, and connections named by an ID instead of an IP address and port.</p>
+</header>
+
+<section>
+  <div class="eyebrow">Connection setup</div>
+  <h2>One handshake instead of two</h2>
+  <p>TCP and TLS are separate layers, so each needs its own round trip before any request can leave. QUIC carries the TLS 1.3 messages inside its first packets, so transport and encryption are ready after one round trip. A client that has talked to the server before can send its request in the very first flight.</p>
+  <figure>
+    <div class="hs" id="hs"></div>
+    <div><button id="replay" type="button">Replay in time order</button></div>
+    <figcaption>Time runs downward on the same scale in all three panels; one RTT is a full round trip. Blue arrows carry application data, and the blue bar on the client side is the wait until the first response byte. 0-RTT data can be replayed by an attacker, so it is only safe for idempotent requests.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <div class="eyebrow">Streams</div>
+  <h2>A lost packet stalls one stream, not all of them</h2>
+  <p>HTTP/2 multiplexes many requests over one TCP connection, but TCP only knows one ordered byte stream. When a packet is lost, everything behind it waits in the kernel until the retransmission arrives, even data that belongs to other requests. QUIC orders each stream separately, so only the stream that lost data waits.</p>
+  <figure>
+    <div class="hol" id="hol"></div>
+    <figcaption>Three streams share one connection, one packet per time slot. Click any packet in the top row to make it the lost one. The rows below show when each stream's data reaches the application.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <div class="eyebrow">On the wire</div>
+  <h2>What a QUIC packet looks like</h2>
+  <p>Each UDP datagram carries one or more QUIC packets, and each packet carries frames. A <code>STREAM</code> frame holds a stream ID, a byte offset and data, which is how the receiver reassembles each stream by itself. Nearly everything is encrypted, including acknowledgements, so middleboxes cannot inspect or rewrite the transport.</p>
+  <figure>
+    <div class="scroll">
+      <div class="dgram" role="img" aria-label="A UDP datagram holding a QUIC short-header packet: flags and connection ID in the clear, a masked packet number, then encrypted frames and an authentication tag">
+        <div class="box"><div class="cap">UDP</div><div class="inner"><div class="seg">UDP header<small>ports · 8 bytes</small></div></div></div>
+        <div class="box grow"><div class="cap">QUIC packet (1-RTT, short header)</div>
+          <div class="inner">
+            <div class="seg">Flags<small>1 byte</small></div>
+            <div class="seg">Dest. connection ID<small>0–20 bytes</small></div>
+            <div class="seg masked">Packet number<small>1–4 bytes · masked</small></div>
+            <div class="seg enc">ACK<small>ranges received</small></div>
+            <div class="seg enc grow">STREAM<small>id 0 · offset 0 · data</small></div>
+            <div class="seg enc grow">STREAM<small>id 4 · offset 1200 · data</small></div>
+            <div class="seg enc">AEAD tag<small>16 bytes</small></div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <figcaption>Shaded fields are encrypted. The flags and connection ID are readable but authenticated, so tampering is detected. The packet number is masked with header protection.</figcaption>
+  </figure>
+  <ul>
+    <li><strong>Connection IDs allow migration.</strong> TCP identifies a connection by the two IP addresses and ports. QUIC uses the connection ID, so a phone moving from Wi-Fi to cellular keeps its connection after a short path check.</li>
+    <li><strong>Packet numbers are never reused.</strong> A retransmission sends the lost frames in a new packet with a new number, so an acknowledgement always says exactly which transmission arrived. That gives cleaner RTT estimates than TCP gets.</li>
+    <li><strong>Stream IDs encode their type.</strong> The low two bits say who opened the stream and whether it is bidirectional: 0, 4, 8… are client-opened bidirectional streams.</li>
+    <li><strong>Flow control works at two levels.</strong> Each stream has a credit limit, and so does the connection as a whole.</li>
+    <li><strong>It lives in user space.</strong> Loss recovery and congestion control ship with the application or library, not the kernel, so they can change without an OS update.</li>
+  </ul>
+</section>
+
+<section>
+  <div class="eyebrow">RFC 9114 · the web on QUIC</div>
+  <h2>HTTP/3</h2>
+  <p>HTTP/3 is HTTP carried over QUIC. Requests and responses mean what they always did: methods, status codes, headers and bodies. What changed is the packaging. Each request gets its own QUIC stream, and inside that stream HTTP/3 writes a few simple frames. Everything QUIC already does (ordering, flow control, opening and closing streams) was removed from HTTP.</p>
+  <figure>
+    <div class="scroll">
+      <div class="layers" role="img" aria-label="The request GET / to www.cloudflare.com as nested layers: a UDP datagram holds a QUIC packet, which holds a STREAM frame, which holds an HTTP/3 HEADERS frame, which holds five QPACK-compressed header fields">
+        <div class="layer"><div class="cap"><b>UDP datagram</b> · 206 bytes · to 104.16.123.96:443</div>
+          <div class="layer"><div class="cap"><b>QUIC 1-RTT packet</b> · 105 bytes · encrypted from here inward</div>
+            <div class="layer"><div class="cap"><b>QUIC STREAM frame</b> · stream 0 · offset 0 · FIN · 50 bytes</div>
+              <div class="layer h3"><div class="cap"><b>HTTP/3 HEADERS frame</b> · type 01 · length 2d (45) · 47 bytes</div>
+                <div class="layer h3"><div class="cap"><b>QPACK field section</b> · prefix 00 00 (no dynamic table)</div>
+                  <div class="bytes">
+                    <span class="by">d1<small>:method GET</small></span>
+                    <span class="by">d7<small>:scheme https</small></span>
+                    <span class="by">c1<small>:path /</small></span>
+                    <span class="by">50 12 "www.cloudflare.com"<small>:authority, literal value of 18 bytes</small></span>
+                    <span class="by">5f 50 11 "raw-quic-demo/0.1"<small>user-agent, literal value of 17 bytes</small></span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+    <figcaption>The real request from the run below, layer by layer. Green is HTTP/3; everything outside it is QUIC and UDP. Three of the five header fields fit in one byte each, because QPACK has a built-in table of common fields: <code>d1</code> means "entry 17, <code>:method GET</code>".</figcaption>
+  </figure>
+  <div class="scroll">
+    <table>
+      <thead><tr><th>Version</th><th>Runs on</th><th>Requests on one connection</th><th>Header compression</th></tr></thead>
+      <tbody>
+        <tr><td>HTTP/1.1</td><td>TCP</td><td>One at a time, as text</td><td>None</td></tr>
+        <tr><td>HTTP/2</td><td>TCP + TLS</td><td>Many at once, but one lost packet stalls all</td><td>HPACK</td></tr>
+        <tr class="hl"><td>HTTP/3</td><td>QUIC over UDP</td><td>Many at once, a loss stalls only that request</td><td>QPACK</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <ul>
+    <li><strong>One request per stream.</strong> The client opens a two-way stream, sends <code>HEADERS</code> and any <code>DATA</code>, and sets FIN. The response comes back on the same stream.</li>
+    <li><strong>Three one-way streams per side.</strong> One control stream carries <code>SETTINGS</code>, and two belong to QPACK. They stay open for the life of the connection.</li>
+    <li><strong>QPACK replaces HPACK.</strong> HTTP/2's compression assumed everything arrives in order. QUIC streams arrive independently, so table updates travel on their own stream.</li>
+    <li><strong>Discovery.</strong> A browser learns a site supports HTTP/3 from the <code>alt-svc</code> header or an HTTPS DNS record, and falls back to HTTP/2 if UDP is blocked.</li>
+  </ul>
+</section>
+
+<section>
+  <div class="eyebrow">Worked example · www.cloudflare.com</div>
+  <h2>Loading a real page, packet by packet</h2>
+  <p>A browser first has to learn that a site speaks QUIC. The server says so in a response header on an ordinary HTTPS connection (or in an HTTPS DNS record). This is what www.cloudflare.com returned to a plain <code>curl -I</code> from this machine:</p>
+  <div class="observed">HTTP/1.1 200 OK
+Content-Type: text/html; charset=utf-8
+Server: cloudflare
+alt-svc: h3=":443"; ma=86400</div>
+  <p>The <code>alt-svc</code> line means "HTTP/3 is available on UDP port 443, remember that for 86,400 seconds". From then on the browser opens a QUIC connection. Below is that exchange for <code>GET https://www.cloudflare.com/</code>, with the client's datagrams on the left and the server's on the right.</p>
+  <p><strong>These are real packets.</strong> They come from one run of <code>raw-quic</code>, a Rust program in this project that uses nothing but a UDP socket and builds, encrypts, decrypts and parses every packet itself. It ran on this machine on 20 December 2026 against 104.16.123.96:443. Every byte, size, offset and packet number below is from that run. The client-side steps are what the program did. The server-side steps are what RFC 9000 and 9001 require of the server, since its internals cannot be observed. Shaded frames are encrypted on the wire.</p>
+  <figure>
+    <p class="hint">Click any header field or frame to expand it: what it means, whether its size is fixed or variable, and the values it can take. Fields marked "variable length" change size from packet to packet. Green frames carry HTTP/3; expand one to see the HTTP/3 bytes inside it.</p>
+    <div class="flow" id="flow"></div>
+    <figcaption>Run it yourself with <code>cargo run -- www.cloudflare.com /</code> in <code>quic-demo/raw-quic</code>. Connection IDs and keys are random, so your bytes will differ. The program does not verify the server certificate and never retransmits, so it is for learning only.</figcaption>
+  </figure>
+</section>
+
+<section>
+  <div class="eyebrow">RFC 9250 · an application on QUIC</div>
+  <h2>DNS over QUIC</h2>
+  <p>Classic DNS sends queries in plain UDP, so anyone on the path can read or forge them. DNS over QUIC (DoQ) sends the same DNS messages over a QUIC connection to the resolver on UDP port 853. It is a direct use of the three ideas above: the lookup is encrypted, a returning client can ask in the first flight, and each query gets its own stream so a slow or lost answer does not delay the others.</p>
+  <figure>
+    <div class="scroll">
+      <div class="doq" role="img" aria-label="One QUIC connection to a resolver carrying two DNS queries, each on its own stream: a two-byte length and the DNS message, then FIN, in each direction">
+        <div class="doq-row"><span class="lab">stream 0</span>
+          <div class="doq-msg"><span class="dir">query →</span><div class="seg enc">Length<small>2 bytes</small></div><div class="seg enc grow">DNS query<small>ID 0 · example.com A</small></div><div class="seg fin">FIN</div></div>
+          <div class="doq-msg"><span class="dir">← answer</span><div class="seg enc">Length<small>2 bytes</small></div><div class="seg enc grow">DNS response<small>ID 0 · A records</small></div><div class="seg fin">FIN</div></div>
+        </div>
+        <div class="doq-row"><span class="lab">stream 4</span>
+          <div class="doq-msg"><span class="dir">query →</span><div class="seg enc">Length<small>2 bytes</small></div><div class="seg enc grow">DNS query<small>ID 0 · rust-lang.org A</small></div><div class="seg fin">FIN</div></div>
+          <div class="doq-msg"><span class="dir">← answer</span><div class="seg enc">Length<small>2 bytes</small></div><div class="seg enc grow">DNS response<small>ID 0 · A records</small></div><div class="seg fin">FIN</div></div>
+        </div>
+      </div>
+    </div>
+    <figcaption>One connection, one client-opened bidirectional stream per query. The message ID is always 0 because the stream already pairs each answer with its question. The connection is negotiated with the ALPN token <code>doq</code>.</figcaption>
+  </figure>
+  <div class="scroll">
+    <table>
+      <thead><tr><th>Transport</th><th>Runs on</th><th>Encrypted</th><th>Setup before first query</th><th>One loss delays</th></tr></thead>
+      <tbody>
+        <tr><td>Plain DNS</td><td>UDP 53</td><td>No</td><td>None</td><td>That query</td></tr>
+        <tr><td>DNS over TLS</td><td>TCP 853</td><td>Yes</td><td>2 RTT</td><td>Every query on the connection</td></tr>
+        <tr><td>DNS over HTTPS</td><td>TCP 443 (HTTP/2)</td><td>Yes</td><td>2 RTT</td><td>Every query on the connection</td></tr>
+        <tr class="hl"><td>DNS over QUIC</td><td>UDP 853</td><td>Yes</td><td>1 RTT, or 0 on return</td><td>That query</td></tr>
+      </tbody>
+    </table>
+  </div>
+  <p>DNS over HTTPS can also run over HTTP/3, which gives it the same transport behavior as DoQ with HTTP framing on top. DoQ skips the HTTP layer and uses a dedicated port, so it is lighter but easier for a network to block.</p>
+</section>
+
+<section>
+  <div class="eyebrow">Sample code</div>
+  <h2>A QUIC client and server in Rust</h2>
+  <p>This uses <code>quinn</code>, the most widely used async QUIC library for Rust. A server and a client run in the same process over loopback. The client opens three streams at once on one connection, and the server upper-cases each message. The project is in <code>quic-demo/</code>; run it with <code>cargo run</code>.</p>
+  <div class="code">
+    <div class="code-head"><span>src/main.rs</span><button id="copy" type="button">Copy</button></div>
+    <pre id="code"></pre>
+  </div>
+  <div class="code">
+    <div class="code-head"><span>Cargo.toml dependencies</span></div>
+<pre>quinn  = "0.11"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen  = "0.13"
+tokio  = { version = "1", features = ["full"] }
+anyhow = "1"
+webpki-roots = "0.26"   # only for the DoQ client below</pre>
+  </div>
+  <p>The second binary is a DNS over QUIC client. It builds DNS queries by hand, sends each on its own stream to a public DoQ resolver, and prints the A records. Run it with <code>cargo run --bin doq -- example.com rust-lang.org</code>.</p>
+  <div class="code">
+    <div class="code-head"><span>src/bin/doq.rs</span><button id="copy2" type="button">Copy</button></div>
+    <pre id="code2"></pre>
+  </div>
+</section>
+</div>
+
+<script type="text/plain" id="src">use std::{sync::Arc, time::Instant};
+
+use anyhow::Result;
+use quinn::{ClientConfig, Connection, Endpoint, Incoming, ServerConfig, StreamId};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    // QUIC has no unencrypted mode: TLS 1.3 is part of the handshake, so even
+    // a local demo needs a certificate. Generate a self-signed one.
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])?;
+    let cert_der = CertificateDer::from(cert.cert);
+    let key_der = PrivatePkcs8KeyDer::from(cert.key_pair.serialize_der());
+
+    // --- Server: one UDP socket, any number of connections ---
+    let server_config = ServerConfig::with_single_cert(vec![cert_der.clone()], key_der.into())?;
+    let server = Endpoint::server(server_config, "127.0.0.1:0".parse()?)?;
+    let server_addr = server.local_addr()?;
+    tokio::spawn(run_server(server.clone()));
+
+    // --- Client: trusts only our self-signed certificate ---
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der)?;
+    let mut client = Endpoint::client("127.0.0.1:0".parse()?)?;
+    client.set_default_client_config(ClientConfig::with_root_certificates(Arc::new(roots))?);
+
+    // One round trip sets up both the transport and the encryption.
+    let started = Instant::now();
+    let conn = client.connect(server_addr, "localhost")?.await?;
+    println!("connected to {server_addr} in {:?}", started.elapsed());
+
+    // Streams are cheap: opening one sends nothing by itself, and each stream
+    // is ordered independently of the others.
+    let mut tasks = Vec::new();
+    for msg in ["alpha", "bravo", "charlie"] {
+        let conn = conn.clone();
+        tasks.push(tokio::spawn(async move { request(&conn, msg).await }));
+    }
+    for task in tasks {
+        let (stream, reply) = task.await??;
+        println!("{stream}: {reply}");
+    }
+
+    println!("smoothed RTT: {:?}", conn.rtt());
+
+    // CONNECTION_CLOSE with an application error code and reason.
+    conn.close(0u32.into(), b"done");
+    client.wait_idle().await;
+    Ok(())
+}
+
+/// Open a bidirectional stream, send `msg`, and read the whole reply.
+async fn request(conn: &Connection, msg: &'static str) -> Result<(StreamId, String)> {
+    let (mut send, mut recv) = conn.open_bi().await?;
+    let id = send.id();
+    send.write_all(msg.as_bytes()).await?;
+    send.finish()?; // sets the FIN bit: "no more data on this stream"
+    let reply = recv.read_to_end(64 * 1024).await?;
+    Ok((id, String::from_utf8(reply)?))
+}
+
+async fn run_server(endpoint: Endpoint) {
+    while let Some(incoming) = endpoint.accept().await {
+        tokio::spawn(async move {
+            if let Err(e) = handle_connection(incoming).await {
+                eprintln!("connection failed: {e}");
+            }
+        });
+    }
+}
+
+async fn handle_connection(incoming: Incoming) -> Result<()> {
+    let conn = incoming.await?; // completes the handshake
+    loop {
+        // Each stream the client opens shows up here.
+        let (mut send, mut recv) = match conn.accept_bi().await {
+            Ok(stream) => stream,
+            Err(quinn::ConnectionError::ApplicationClosed(_)) => return Ok(()),
+            Err(e) => return Err(e.into()),
+        };
+        // One task per stream, so a slow stream never holds up another.
+        tokio::spawn(async move {
+            let body = recv.read_to_end(64 * 1024).await?;
+            send.write_all(&body.to_ascii_uppercase()).await?;
+            send.finish()?;
+            anyhow::Ok(())
+        });
+    }
+}
+</script>
+
+<script type="text/plain" id="src2">use std::{net::Ipv4Addr, sync::Arc};
+
+use anyhow::{bail, Context, Result};
+use quinn::{crypto::rustls::QuicClientConfig, ClientConfig, Connection, Endpoint};
+
+/// A public resolver that speaks DoQ. DoQ uses UDP port 853.
+const RESOLVER: &str = "dns.adguard-dns.com";
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let mut names: Vec<String> = std::env::args().skip(1).collect();
+    if names.is_empty() {
+        names = vec!["example.com".into(), "rust-lang.org".into()];
+    }
+
+    // Trust the usual web CAs, and offer the "doq" ALPN token. The resolver
+    // rejects the handshake without it.
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    tls.alpn_protocols = vec![b"doq".to_vec()];
+
+    // Finding the resolver's own address still uses the system resolver.
+    let addr = tokio::net::lookup_host((RESOLVER, 853))
+        .await?
+        .find(|a| a.is_ipv4())
+        .context("resolver has no IPv4 address")?;
+
+    let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;
+    endpoint.set_default_client_config(ClientConfig::new(Arc::new(QuicClientConfig::try_from(tls)?)));
+    let conn = endpoint.connect(addr, RESOLVER)?.await?;
+
+    let mut tasks = Vec::new();
+    for name in names {
+        let conn = conn.clone();
+        tasks.push(tokio::spawn(async move {
+            let result = resolve(&conn, &name).await;
+            (name, result)
+        }));
+    }
+    for task in tasks {
+        match task.await? {
+            (name, Ok(addrs)) => println!("{name}: {addrs:?}"),
+            (name, Err(e)) => println!("{name}: error: {e}"),
+        }
+    }
+
+    conn.close(0u32.into(), b""); // 0 is DOQ_NO_ERROR
+    endpoint.wait_idle().await;
+    Ok(())
+}
+
+/// One query = one bidirectional stream: send, FIN, read the reply to its FIN.
+async fn resolve(conn: &Connection, name: &str) -> Result<Vec<Ipv4Addr>> {
+    let query = build_query(name)?;
+    // DoQ frames each message with a 2-byte length, like DNS over TCP.
+    let mut framed = (query.len() as u16).to_be_bytes().to_vec();
+    framed.extend_from_slice(&query);
+
+    let (mut send, mut recv) = conn.open_bi().await?;
+    send.write_all(&framed).await?;
+    send.finish()?;
+
+    let reply = recv.read_to_end(2 + 65_535).await?;
+    let len_bytes = reply.get(..2).context("reply too short")?;
+    let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+    parse_a_records(reply.get(2..2 + len).context("reply truncated")?)
+}
+
+/// A minimal DNS query for the A record of `name`.
+fn build_query(name: &str) -> Result<Vec<u8>> {
+    let mut q = vec![
+        0, 0, // message ID: must be 0 in DoQ, the stream identifies the query
+        0x01, 0x00, // flags: recursion desired
+        0, 1, // one question
+        0, 0, 0, 0, 0, 0, // no answer, authority or additional records
+    ];
+    for label in name.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            bail!("invalid name: {name}");
+        }
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.extend_from_slice(&[0, 0, 1, 0, 1]); // end of name, type A, class IN
+    Ok(q)
+}
+
+fn parse_a_records(msg: &[u8]) -> Result<Vec<Ipv4Addr>> {
+    let u16_at = |i: usize| -> Result<usize> {
+        let b = msg.get(i..i + 2).context("message truncated")?;
+        Ok(u16::from_be_bytes([b[0], b[1]]) as usize)
+    };
+    let rcode = msg.get(3).context("message truncated")? & 0x0f;
+    if rcode != 0 {
+        bail!("resolver returned RCODE {rcode}");
+    }
+    let (questions, answers) = (u16_at(4)?, u16_at(6)?);
+
+    let mut pos = 12;
+    for _ in 0..questions {
+        pos = skip_name(msg, pos)? + 4; // type + class
+    }
+    let mut addrs = Vec::new();
+    for _ in 0..answers {
+        pos = skip_name(msg, pos)?;
+        // type(2) class(2) ttl(4) rdlength(2) rdata
+        let (rtype, rdlen) = (u16_at(pos)?, u16_at(pos + 8)?);
+        let rdata = msg.get(pos + 10..pos + 10 + rdlen).context("record truncated")?;
+        if rtype == 1 && rdlen == 4 {
+            addrs.push(Ipv4Addr::new(rdata[0], rdata[1], rdata[2], rdata[3]));
+        }
+        pos += 10 + rdlen;
+    }
+    Ok(addrs)
+}
+
+/// Step over a possibly compressed domain name and return the next offset.
+fn skip_name(msg: &[u8], mut pos: usize) -> Result<usize> {
+    loop {
+        let len = *msg.get(pos).context("name truncated")? as usize;
+        if len & 0xc0 == 0xc0 {
+            return Ok(pos + 2); // compression pointer ends the name
+        }
+        pos += 1 + len;
+        if len == 0 {
+            return Ok(pos);
+        }
+    }
+}
+</script>
+
+<script>
+/* ---------- handshake diagrams ---------- */
+const HS = [
+  {title:'TCP + TLS 1.3', sub:'what HTTP/2 uses', req:2, resp:3, msgs:[
+    [0,'SYN',''],[.5,'SYN-ACK',''],[1,'ACK','TLS ClientHello'],[1.5,'TLS ServerHello','cert, Finished'],
+    [2,'TLS Finished','HTTP request',1],[2.5,'','HTTP response',1]]},
+  {title:'QUIC, first visit', sub:'1-RTT handshake', req:1, resp:2, msgs:[
+    [0,'Initial','ClientHello'],[.5,'Initial + Handshake','ServerHello, cert, Fin'],
+    [1,'Handshake + 1-RTT','Finished + request',1],[1.5,'1-RTT','HTTP response',1]]},
+  {title:'QUIC, return visit', sub:'0-RTT resumption', req:0, resp:1, msgs:[
+    [0,'Initial + 0-RTT','ClientHello + request',1],[.5,'Initial+Handshake+1-RTT','ServerHello + response',1],
+    [1,'Handshake','Finished']]}
+];
+const X1=56, X2=236, RTT=140, TOP=44, H=TOP+3*RTT+18, y=t=>TOP+t*RTT;
+const ANG=Math.atan2(RTT/2,X2-X1)*180/Math.PI;
+function hsSvg(p){
+  let s=`<svg viewBox="0 0 260 ${H}" role="img" aria-label="${p.title}: request leaves after ${p.req} round trips, first response byte arrives after ${p.resp}">`;
+  for(let r=0;r<=3;r++) s+=`<line class="grid" x1="44" x2="250" y1="${y(r)}" y2="${y(r)}"/><text class="dim" x="2" y="${y(r)+3.5}">${r?r+' RTT':'0'}</text>`;
+  s+=`<text class="dim" x="${X1}" y="20" text-anchor="middle">client</text><text class="dim" x="${X2}" y="20" text-anchor="middle">server</text>`;
+  s+=`<line class="life" x1="${X1}" x2="${X1}" y1="30" y2="${H-4}"/><line class="life" x1="${X2}" x2="${X2}" y1="30" y2="${H-4}"/>`;
+  s+=`<rect class="bar" x="${X1-4}" y="${y(0)}" width="8" height="${y(p.resp)-y(0)}"/>`;
+  for(const [t,a,b,app] of p.msgs){
+    const right=Number.isInteger(t), xa=right?X1:X2, xb=right?X2:X1, ya=y(t), yb=y(t+.5);
+    const L=Math.hypot(xb-xa,yb-ya), ux=(xb-xa)/L, uy=(yb-ya)/L, bx=xb-ux*9, by=yb-uy*9;
+    const head=`${xb},${yb} ${bx-uy*3.5},${by+ux*3.5} ${bx+uy*3.5},${by-ux*3.5}`;
+    s+=`<g class="msg${app?' app':''}" style="--d:${t}"><line x1="${xa}" y1="${ya}" x2="${bx}" y2="${by}" stroke="currentColor" stroke-width="1.4"/>`+
+       `<polygon points="${head}" fill="currentColor"/>`+
+       `<g transform="translate(${(xa+xb)/2},${(ya+yb)/2}) rotate(${right?ANG:-ANG})">`+
+       `<text text-anchor="middle" y="-6">${a}</text><text text-anchor="middle" y="14">${b}</text></g></g>`;
+  }
+  s+=`<circle class="dot" cx="${X1}" cy="${y(p.req)}" r="4.5"/><circle class="dot" cx="${X1}" cy="${y(p.resp)}" r="4.5"/>`;
+  return s+'</svg>';
+}
+const hs=document.getElementById('hs');
+hs.innerHTML=HS.map(p=>`<div class="hs-panel"><div><h3>${p.title}</h3><div class="sub">${p.sub}</div></div>${hsSvg(p)}
+  <div class="hs-sum"><b>${p.resp} RTT</b>to the first response byte. The request leaves ${p.req?'after '+p.req+' RTT':'immediately'}.</div></div>`).join('');
+let hsTimer;
+document.getElementById('replay').onclick=()=>{
+  hs.classList.remove('playing'); void hs.offsetWidth; hs.classList.add('playing');
+  clearTimeout(hsTimer); hsTimer=setTimeout(()=>hs.classList.remove('playing'),4000);
+};
+
+/* ---------- head-of-line blocking ---------- */
+const N=12, NAMES=['A','B','C'], hol=document.getElementById('hol');
+let lost=4;
+function renderHol(){
+  const order=[];
+  for(let p=0;p<N;p++){ order.push({p,lost:p===lost}); if(p===Math.min(lost+3,N-1)) order.push({p:lost,retx:true}); }
+  const col=p=>order.findIndex(o=>o.p===p&&!o.retx), rcol=order.findIndex(o=>o.retx), lcol=col(lost);
+  const deliver=(p,quic)=> p===lost?rcol : (p>lost && (!quic || p%3===lost%3)) ? Math.max(col(p),rcol) : col(p);
+  let h=`<div class="hol-block"><div class="hol-title">Packets arriving at the receiver <span>click one to lose it</span></div><div class="row"><span class="lab">wire</span>`;
+  for(const o of order){
+    const n=NAMES[o.p%3];
+    h+= o.retx ? `<span class="pkt retx s${o.p%3}" title="retransmission of the lost packet">${n}</span>`
+      : `<button type="button" class="pkt s${o.p%3}${o.lost?' lost':''}" aria-pressed="${!!o.lost}" aria-label="Packet ${o.p+1}, stream ${n}${o.lost?', lost':''}" data-p="${o.p}">${o.lost?'×':n}</button>`;
+  }
+  h+=`</div></div>`;
+  for(const quic of [false,true]){
+    const held=new Set();
+    h+=`<div class="hol-block"><div class="hol-title">${quic?'HTTP/3 over QUIC':'HTTP/2 over TCP'} <span>${quic?'each stream ordered separately':'one ordered byte stream'}</span></div>`;
+    for(let s=0;s<3;s++){
+      const cells=Array.from({length:order.length},()=>[]);
+      let rowHeld=false;
+      for(let p=s;p<N;p+=3){ const d=deliver(p,quic); cells[d].push(p); if(d>col(p)) rowHeld=true; }
+      if(rowHeld) held.add(NAMES[s]);
+      h+=`<div class="row"><span class="lab">stream ${NAMES[s]}</span>`;
+      cells.forEach((c,i)=>{
+        const blocked=rowHeld && i>=lcol && i<rcol;
+        h+=`<span class="cell ${blocked?'blocked':'track'}">${c.map(()=>`<i class="chunk s${s}"></i>`).join('')}</span>`;
+      });
+      h+=`</div>`;
+    }
+    const list=[...held];
+    h+=`<div class="verdict">Streams that had to wait: <b>${list.join(', ')}</b>${list.length>1?'. Data for every stream sat behind the gap.':'. The other streams never noticed the loss.'}</div></div>`;
+  }
+  h+=`<div class="key"><span><i class="s0"></i>data delivered to the app</span><span><i class="cell blocked" style="height:14px"></i>waiting on the retransmission</span>`+
+     `<span><i class="pkt lost" style="height:14px"></i>lost packet</span><span><i class="pkt retx s${lost%3}" style="height:14px"></i>its retransmission</span></div>`;
+  hol.innerHTML=h;
+}
+hol.addEventListener('click',e=>{
+  const b=e.target.closest('button[data-p]'); if(!b) return;
+  lost=+b.dataset.p; renderHol();
+  const again=hol.querySelector(`button[data-p="${lost}"]`); if(again) again.focus();
+});
+renderHol();
+
+/* ---------- packet walkthrough ---------- */
+const VARINT=`<table><tr><th>First two bits</th><th>Total size</th><th>Value bits</th></tr>
+<tr><td>00</td><td>1 byte</td><td>6</td></tr><tr><td>01</td><td>2 bytes</td><td>14</td></tr><tr><td>10</td><td>4 bytes</td><td>30</td></tr><tr><td>11</td><td>8 bytes</td><td>62</td></tr></table>`;
+const DOCS={
+ flags:{t:'First byte (flags)', size:'Fixed: 1 byte', body:`<p>The top bit says which header layout follows. Every other field in the header depends on it.</p>
+  <table><tr><th>Bits</th><th>Long header (bit 7 = 1)</th><th>Short header (bit 7 = 0)</th></tr>
+  <tr><td>7</td><td>1 = long</td><td>0 = short</td></tr>
+  <tr><td>6</td><td>always 1</td><td>always 1</td></tr>
+  <tr><td>5–4</td><td>packet type (below)</td><td>bit 5: spin bit · bit 4: reserved</td></tr>
+  <tr><td>3–2</td><td>reserved</td><td>bit 3: reserved · bit 2: key phase</td></tr>
+  <tr><td>1–0</td><td>packet number length − 1</td><td>packet number length − 1</td></tr></table>
+  <table><tr><th>Type bits</th><th>Long-header packet type</th></tr>
+  <tr><td>00</td><td>Initial</td></tr><tr><td>01</td><td>0-RTT</td></tr><tr><td>10</td><td>Handshake</td></tr><tr><td>11</td><td>Retry</td></tr></table>
+  <p>Examples from this run: <code>c3</code> = 1100 0011 is long, Initial, 4-byte packet number. <code>e3</code> = 1110 0011 is long, Handshake. <code>43</code> = 0100 0011 is short (1-RTT). Header protection masks the low 4 bits of a long header and the low 5 bits of a short one, which is why <code>c3</code> went out as <code>c8</code>.</p>`},
+ version:{t:'Version', size:'Fixed: 4 bytes · long headers only', body:`<p>Tells the receiver which QUIC version the rest of the packet follows. Short headers omit it because the version was settled during the handshake.</p>
+  <table><tr><th>Value</th><th>Meaning</th></tr>
+  <tr><td>00 00 00 01</td><td>QUIC version 1 (RFC 9000)</td></tr>
+  <tr><td>6b 33 43 cf</td><td>QUIC version 2 (RFC 9369)</td></tr>
+  <tr><td>00 00 00 00</td><td>Version Negotiation packet: "I don't speak yours, here are mine"</td></tr>
+  <tr><td>?a ?a ?a ?a</td><td>reserved values that clients send on purpose to test version negotiation</td></tr></table>`},
+ cidlen:{t:'Connection ID length', size:'Fixed: 1 byte · long headers only', body:`<p>The number of bytes in the connection ID that follows. In version 1 it must be 0 to 20. A long header has two of these, one before the destination ID and one before the source ID.</p>
+  <p>Here <code>08</code> means 8 bytes and <code>14</code> (hex) means 20 bytes.</p>`},
+ cid:{t:'Connection ID', v:1, size:'Variable: 0 to 20 bytes', body:`<p>Each endpoint chooses the IDs that the other side uses to reach it, including how long they are. In this run the program chose 8 bytes for itself and Cloudflare chose 20.</p>
+  <table><tr><th>Header</th><th>How the receiver knows the length</th></tr>
+  <tr><td>Long</td><td>a 1-byte length field sits right before each ID</td></tr>
+  <tr><td>Short</td><td>no length field: the destination ID is one the receiver issued, so it already knows</td></tr></table>
+  <p>The first destination ID in a connection is special. The client makes it up at random (at least 8 bytes), and both sides derive the Initial keys from it. The server then replaces it with an ID of its own choosing.</p>
+  <p>A length of 0 is allowed. Chrome uses it, so packets sent to Chrome carry no ID and are matched by address and port.</p>`},
+ token:{t:'Token length and token', v:1, size:'Variable: a varint length (1 to 8 bytes), then that many token bytes · Initial packets only', body:`<p>Zero here, so the field is the single byte <code>00</code> and no token follows. It is non-zero when the client returns a token the server gave it earlier, either in a Retry packet or a NEW_TOKEN frame. A valid token proves the client's address without an extra round trip.</p>${VARINT}`},
+ length:{t:'Length', v:1, size:'Variable: a varint of 1, 2, 4 or 8 bytes · long headers only', body:`<p>Counts everything after it in this packet: packet number, encrypted payload and the 16-byte tag. It exists so several packets can share one datagram, since the receiver needs to know where the next one starts. A short header has no length, so a 1-RTT packet is always last in its datagram.</p>${VARINT}
+  <p>Example: <code>44 96</code> starts with bits 01, so it is 2 bytes, and the remaining 14 bits are 0x0496 = 1,174.</p>`},
+ pn:{t:'Packet number', v:1, size:'Variable: 1 to 4 bytes', body:`<p>The length is given by the low two bits of the first byte, plus one. Only the low bytes of the full number are sent. The receiver rebuilds the full value from the largest number it has seen so far.</p>
+  <p>It is hidden on the wire by header protection, so the receiver must unmask the first byte before it even knows how long this field is.</p>
+  <table><tr><th>Number space</th><th>Used by</th></tr>
+  <tr><td>Initial</td><td>Initial packets</td></tr><tr><td>Handshake</td><td>Handshake packets</td></tr><tr><td>Application</td><td>0-RTT and 1-RTT packets</td></tr></table>
+  <p>Each space counts separately and a number is never reused within a space.</p>`},
+ PADDING:{t:'PADDING frame', size:'Type 0x00 · 1 byte, no fields', body:`<p>A single zero byte that does nothing. Repeated to make a packet bigger, most often to bring a datagram with an Initial packet up to 1,200 bytes.</p>`},
+ ACK:{t:'ACK frame', size:'Type 0x02, or 0x03 with ECN counts · variable', body:`<p>Lists the packet numbers received, as ranges counted down from the largest. Every field is a varint.</p>
+  <table><tr><th>Field</th><th>Meaning</th></tr>
+  <tr><td>Largest acknowledged</td><td>highest packet number seen</td></tr>
+  <tr><td>ACK delay</td><td>how long the receiver waited before acknowledging, so the sender can subtract it from its RTT sample</td></tr>
+  <tr><td>Range count</td><td>how many extra ranges follow</td></tr>
+  <tr><td>First range</td><td>how many packets directly below the largest were also received</td></tr>
+  <tr><td>Gap, range length</td><td>repeated: packets missing, then packets received</td></tr>
+  <tr><td>ECN counts</td><td>type 0x03 only: three counters for congestion marks</td></tr></table>`},
+ CRYPTO:{t:'CRYPTO frame', size:'Type 0x06 · variable', body:`<p>Carries TLS handshake bytes. It works like a STREAM frame without a stream ID: one ordered byte stream per encryption level.</p>
+  <table><tr><th>Field</th><th>Size</th></tr><tr><td>Offset</td><td>varint</td></tr><tr><td>Length</td><td>varint</td></tr><tr><td>Data</td><td>Length bytes</td></tr></table>`},
+ STREAM:{t:'STREAM frame', size:'Types 0x08 to 0x0f · variable', body:`<p>Carries application data. The low three bits of the type say which optional fields are present.</p>
+  <table><tr><th>Type bit</th><th>Name</th><th>When set</th></tr>
+  <tr><td>0x04</td><td>OFF</td><td>an Offset field is present, otherwise the offset is 0</td></tr>
+  <tr><td>0x02</td><td>LEN</td><td>a Length field is present, otherwise the data runs to the end of the packet</td></tr>
+  <tr><td>0x01</td><td>FIN</td><td>this frame ends the stream</td></tr></table>
+  <table><tr><th>Field</th><th>Size</th></tr><tr><td>Stream ID</td><td>varint</td></tr><tr><td>Offset</td><td>varint, optional</td></tr><tr><td>Length</td><td>varint, optional</td></tr><tr><td>Data</td><td>the rest</td></tr></table>
+  <table><tr><th>Stream ID low bits</th><th>Kind of stream</th><th>IDs</th></tr>
+  <tr><td>00</td><td>client-opened, two-way</td><td>0, 4, 8…</td></tr><tr><td>01</td><td>server-opened, two-way</td><td>1, 5, 9…</td></tr>
+  <tr><td>10</td><td>client-opened, one-way</td><td>2, 6, 10…</td></tr><tr><td>11</td><td>server-opened, one-way</td><td>3, 7, 11…</td></tr></table>`},
+ NEW_CONNECTION_ID:{t:'NEW_CONNECTION_ID frame', size:'Type 0x18 · variable', body:`<p>Hands the peer a spare connection ID to switch to, for example after moving to a new network.</p>
+  <table><tr><th>Field</th><th>Size</th></tr><tr><td>Sequence number</td><td>varint</td></tr><tr><td>Retire prior to</td><td>varint</td></tr>
+  <tr><td>Length</td><td>1 byte, value 1 to 20</td></tr><tr><td>Connection ID</td><td>Length bytes</td></tr><tr><td>Stateless reset token</td><td>16 bytes</td></tr></table>`},
+ HANDSHAKE_DONE:{t:'HANDSHAKE_DONE frame', size:'Type 0x1e · 1 byte, no fields', body:`<p>Only the server sends it. It tells the client the handshake is confirmed, so Handshake keys can be discarded.</p>`},
+ CONNECTION_CLOSE:{t:'CONNECTION_CLOSE frame', size:'Type 0x1c or 0x1d · variable', body:`<p>Ends the connection immediately.</p>
+  <table><tr><th>Type</th><th>Who is reporting</th></tr><tr><td>0x1c</td><td>QUIC itself (a transport error code)</td></tr><tr><td>0x1d</td><td>the application, here HTTP/3 (its own error codes)</td></tr></table>
+  <table><tr><th>Field</th><th>Size</th></tr><tr><td>Error code</td><td>varint</td></tr><tr><td>Frame type</td><td>varint, type 0x1c only</td></tr><tr><td>Reason length</td><td>varint</td></tr><tr><td>Reason</td><td>text, may be empty</td></tr></table>`}
+};
+function fieldKey(list,i){
+  const l=list[i][1], next=list[i+1]?list[i+1][1]:'', isCid=s=>/connection ID|destination|source/.test(s);
+  if(/header/.test(l)) return 'flags';
+  if(/^version/.test(l)) return 'version';
+  if(/^token/.test(l)) return 'token';
+  if(/^length/.test(l)) return isCid(next)?'cidlen':'length';
+  if(isCid(l)) return 'cid';
+  if(/^packet number/.test(l)) return 'pn';
+}
+const H3FRAMES=`<table><tr><th>Type</th><th>HTTP/3 frame</th><th>Purpose</th></tr>
+<tr><td>00</td><td>DATA</td><td>request or response body</td></tr><tr><td>01</td><td>HEADERS</td><td>QPACK-compressed header fields</td></tr>
+<tr><td>03</td><td>CANCEL_PUSH</td><td>server push, rarely used</td></tr><tr><td>04</td><td>SETTINGS</td><td>connection options, control stream only</td></tr>
+<tr><td>05</td><td>PUSH_PROMISE</td><td>server push</td></tr><tr><td>07</td><td>GOAWAY</td><td>graceful shutdown: no new requests</td></tr>
+<tr><td>0d</td><td>MAX_PUSH_ID</td><td>server push</td></tr></table>
+<p>Every HTTP/3 frame is a varint type, a varint length, then that many bytes.</p>`;
+const H3TYPES=`<table><tr><th>First byte</th><th>One-way stream type</th></tr>
+<tr><td>00</td><td>control stream</td></tr><tr><td>01</td><td>push stream</td></tr><tr><td>02</td><td>QPACK encoder stream</td></tr><tr><td>03</td><td>QPACK decoder stream</td></tr>
+<tr><td>21, 40, 5f…</td><td>reserved: must be ignored</td></tr></table>`;
+const H3DOCS={
+ ctrl:{t:'control stream and SETTINGS', body:`<p>The first byte on a one-way stream says what the stream is for. <code>00</code> marks the control stream, and the first frame on it must be SETTINGS. The client sent exactly three bytes: <code>00</code> (control stream), <code>04</code> (SETTINGS), <code>00</code> (length 0, all defaults). Cloudflare's was 24 bytes because it sets several options.</p>${H3TYPES}${H3FRAMES}`},
+ qpack:{t:'QPACK streams', body:`<p>Each side opens an encoder stream (type <code>02</code>) and a decoder stream (type <code>03</code>). The encoder stream carries additions to the dynamic header table, and the decoder stream acknowledges them. Here each carried only its type byte, because neither side added table entries.</p>${H3TYPES}`},
+ grease:{t:'a reserved stream type', body:`<p>Cloudflare opens a stream with a type that means nothing and sends 26 bytes on it. Clients must ignore unknown stream types, and sending one on every connection makes sure they keep doing so. This keeps the protocol extensible.</p>${H3TYPES}`},
+ req:{t:'the request', body:`<p>The stream data is one HEADERS frame of 47 bytes. There is no DATA frame because a GET has no body, and the FIN bit on the QUIC frame ends the request.</p>
+  <table><tr><th>Bytes</th><th>Meaning</th></tr>
+  <tr><td>01 2d</td><td>frame type HEADERS, length 45</td></tr>
+  <tr><td>00 00</td><td>QPACK prefix: no dynamic table entries needed</td></tr>
+  <tr><td>d1</td><td>static table entry 17 = <code>:method GET</code></td></tr>
+  <tr><td>d7</td><td>static table entry 23 = <code>:scheme https</code></td></tr>
+  <tr><td>c1</td><td>static table entry 1 = <code>:path /</code></td></tr>
+  <tr><td>50 12 …</td><td>name from entry 0 (<code>:authority</code>), then an 18-byte literal: www.cloudflare.com</td></tr>
+  <tr><td>5f 50 11 …</td><td>name from entry 95 (<code>user-agent</code>), then a 17-byte literal: raw-quic-demo/0.1</td></tr></table>
+  ${H3FRAMES}`},
+ resp:{t:'the response', body:`<p>Stream 0 carries the response as a sequence of HTTP/3 frames that span many QUIC packets. QUIC reassembles the bytes by offset first, and HTTP/3 then reads frames from the result.</p>
+  <table><tr><th>Stream bytes</th><th>HTTP/3 frame</th></tr>
+  <tr><td>0 to 3,619</td><td>HEADERS, 3,617 bytes of QPACK: <code>:status: 200</code>, <code>content-type: text/html; charset=utf-8</code> and about 30 more fields</td></tr>
+  <tr><td>3,620 onward</td><td>DATA frames with the HTML body: 17,354 bytes by the time the program stopped</td></tr></table>
+  <p>A frame boundary has nothing to do with a packet boundary. The HEADERS frame alone fills the first three packets and part of the fourth.</p>${H3FRAMES}`}
+};
+function h3Key(l){ return /control/.test(l)?'ctrl':/QPACK/.test(l)?'qpack':/reserved/.test(l)?'grease':/HEADERS|GET/.test(l)?'req':'resp'; }
+function chip(cls,key,main,label){
+  const d=DOCS[key], h3=/\bh3\b/.test(cls), inner=`${main}${h3?'<em class="h3tag">HTTP/3</em>':''}${label?`<small>${label}</small>`:''}`;
+  return d?`<button type="button" class="${cls} chip" data-doc="${key}"${h3?` data-h3="${h3Key(label)}"`:''} aria-expanded="false">${inner}${d.v&&cls==='by'?'<em class="var">variable length</em>':''}</button>`
+          :`<span class="${cls}">${inner}</span>`;
+}
+const ODCID='8b ad 0a f7 68 fc f7 6c', CCID='7f 7e 71 ab 44 47 c0 44', SCID='01 95 79 15 38 b7 36 f3 9e 97 67 14 73 b0 77 f3 9e e1 45 17';
+const FLOW=[
+ {dir:'c2s', title:'Datagram 1: the client says hello', size:'1,200 bytes', rx:'server', packets:[
+   {name:'Initial packet', note:'packet number 0 · 1,200 bytes · Initial keys',
+    bytes:[['c3','long header, Initial, 4-byte packet number'],['00 00 00 01','version 1'],['08','length'],[ODCID,'destination connection ID, random'],
+           ['08','length'],[CCID,'source connection ID, ours'],['00','token length'],['44 96','length 1,174'],['00 00 00 00','packet number 0']],
+    wire:'c8 00 00 00 01 08 8b ad 0a f7 68 fc f7 6c 08 7f 7e 71 ab 44 47 c0 44 00 44 96 7b 94 42 1d 90 5c',
+    frames:[['CRYPTO','offset 0 · 212 bytes · TLS ClientHello: SNI www.cloudflare.com, ALPN h3, x25519 key share, QUIC transport parameters'],
+            ['PADDING','938 zero bytes, to reach the 1,200-byte minimum']]}],
+  steps:['Sees a long header with version 1 and type Initial, and no existing connection for this connection ID, so it treats it as a new connection.',
+         'Drops the datagram if it is smaller than 1,200 bytes. The padding proves the path can carry full-size packets and limits amplification.',
+         'Derives the Initial keys from the destination connection ID and a salt published in the RFC. In this run the client key came out as <code>aa0bdf7a…9e3762bc</code>. Anyone on the path can derive it too, so Initial packets are tamper-evident but not secret.',
+         'Removes header protection: compare the two byte rows above. The first byte <code>c3</code> went out as <code>c8</code> and the packet number <code>00000000</code> as <code>7b94421d</code>. Then it verifies and decrypts the payload with AES-128-GCM.',
+         'Hands the CRYPTO bytes to TLS, which picks the cipher suite, agrees on <code>h3</code>, and computes the handshake keys from the key share.',
+         'Chooses its own connection ID. Until the client\'s address is validated it may send at most three times what it received (3,600 bytes).']},
+ {dir:'s2c', title:'Datagram 2: server hello', size:'1,200 bytes', rx:'client', packets:[
+   {name:'Initial packet', note:'packet number 0 · 154 bytes, the rest of the datagram is padding',
+    bytes:[['c4','long header, Initial (low bits masked)'],['00 00 00 01','version 1'],['08','length'],[CCID,'destination: our connection ID'],
+           ['14','length 20'],[SCID,'source: the server\'s connection ID']],
+    frames:[['ACK','packet 0'],['CRYPTO','offset 0 · 90 bytes · TLS ServerHello: cipher suite 0x1301 (AES-128-GCM, SHA-256), server x25519 key 9c6a1d49…dbffd21b']]}],
+  steps:['Removes header protection with the server half of the Initial keys, revealing packet number 0, then verifies the AES-GCM tag and decrypts 99 bytes of frames.',
+         'Reads the server\'s source connection ID and addresses every later packet to it.',
+         'Processes the ACK: its packet 0 arrived, so nothing needs resending.',
+         'Feeds ServerHello to TLS, combines its x25519 private key with the server\'s public key, and derives the Handshake keys.']},
+ {dir:'s2c', title:'Datagram 3: encrypted extensions and the start of the certificate', size:'1,200 bytes', rx:'client', packets:[
+   {name:'Handshake packet', note:'packet number 1 · 1,200 bytes · Handshake keys',
+    frames:[['CRYPTO','offset 0 · 1,142 bytes · TLS EncryptedExtensions (100 bytes), then the first part of the Certificate']]}],
+  steps:['Decrypts with the Handshake keys it derived a moment ago.',
+         'Appends the CRYPTO bytes to the handshake stream at offset 0. EncryptedExtensions is complete. The Certificate message is not, so it waits.',
+         'Cloudflare numbers its packets 0, 1, 2… across all three packet types here. That is allowed: each type has its own number space, and only order within a space matters.']},
+ {dir:'c2s', title:'Datagram 4: the client acknowledges', size:'62 bytes', rx:'server', packets:[
+   {name:'Handshake packet', note:'packet number 0 · 62 bytes · sent again as packet 1 after the next datagram',
+    bytes:[['e3','long header, Handshake'],['00 00 00 01','version 1'],['14','length 20'],[SCID,'destination: the server\'s ID'],
+           ['08','length'],[CCID,'source: ours'],['40 19','length 25'],['00 00 00 00','packet number 0']],
+    frames:[['ACK','Handshake packet 1']]}],
+  steps:['Only a client that completed the key exchange can produce a valid Handshake packet, so this proves the client is really at its address. The three-times sending limit is lifted.',
+         'Discards its Initial keys. Initial packets are no longer accepted.']},
+ {dir:'s2c', title:'Datagrams 5 and 7: the rest of the certificate', size:'1,200 and 543 bytes', rx:'client', packets:[
+   {name:'Handshake packet', note:'packet number 2 · 1,200 bytes', frames:[['CRYPTO','offset 1,142 · 1,141 bytes · Certificate, continued']]},
+   {name:'Handshake packet', note:'packet number 3 · 543 bytes',
+    frames:[['CRYPTO','offset 2,283 · 484 bytes · end of Certificate (2,552 bytes in total), CertificateVerify (79 bytes), Finished (36 bytes)']]}],
+  steps:['Reassembles the TLS messages from the CRYPTO frames by offset, exactly as it will later reassemble streams.',
+         'A real client now checks the certificate chain for www.cloudflare.com, the CertificateVerify signature and the Finished MAC. The demo program skips this check, which is why it is not a safe client.',
+         'Derives the 1-RTT (application) keys from the full handshake transcript.']},
+ {dir:'c2s', title:'Datagram 8: handshake finished, request sent', size:'206 bytes', rx:'server', packets:[
+   {name:'Handshake packet', note:'packet number 2 · 101 bytes', frames:[['ACK','Handshake packets 1–3'],['CRYPTO','offset 0 · 36 bytes · TLS Finished']]},
+   {name:'1-RTT packet', note:'packet number 0 · 105 bytes · application keys · same datagram',
+    bytes:[['43','short header, 4-byte packet number'],[SCID,'destination connection ID'],['00 00 00 00','packet number 0']],
+    wire:'5d 01 95 79 15 38 b7 36 f3 9e 97 67 14 73 b0 77 f3 9e e1 45 17 16 3c aa 08 9b 84 dc 7f aa 58 88',
+    frames:[['STREAM','id 2 · HTTP/3 control stream: SETTINGS'],['STREAM','ids 6 and 10 · QPACK encoder and decoder streams'],
+            ['STREAM','id 0 · offset 0 · FIN · HEADERS: :method GET, :scheme https, :authority www.cloudflare.com, :path /']]}],
+  steps:['Verifies the client\'s Finished message. The handshake is complete on the server side.',
+         'The short-header packet has no version, type or length field. The server looks up the connection by the 20-byte connection ID and decrypts with the 1-RTT keys.',
+         'Stream 0 ends in binary 00: client-opened, two-way. It is the first request stream. HTTP/3 decodes the HEADERS frame with QPACK and passes the request to the web server.',
+         'The FIN bit says the request is complete. The server will answer on the same stream.']},
+ {dir:'s2c', title:'Handshake confirmed, and the server opens its own streams', size:'72 bytes, then five small datagrams', rx:'client', packets:[
+   {name:'1-RTT packet', note:'packet number 4 · 72 bytes',
+    frames:[['ACK','1-RTT packet 0'],['NEW_CONNECTION_ID','sequence 1 · 0137c2ea…efd2aa74'],['HANDSHAKE_DONE','']]},
+   {name:'1-RTT packets', note:'packet numbers 5 to 9 · 32 to 56 bytes each',
+    frames:[['STREAM','id 3 · 24 bytes · HTTP/3 control stream: SETTINGS'],['STREAM','id 7 · QPACK encoder stream'],['STREAM','id 11 · QPACK decoder stream'],
+            ['STREAM','id 15 · 26 bytes · FIN · a reserved stream type sent on purpose, which clients must ignore']]}],
+  steps:['HANDSHAKE_DONE confirms the handshake. The client can discard its Handshake keys.',
+         'Keeps the spare connection ID so it can switch IDs if it moves to a new network path.',
+         'Stream IDs 3, 7, 11 and 15 all end in binary 11: server-opened and one-way. The first byte on each says what it is for.']},
+ {dir:'s2c', title:'The response', size:'18 datagrams of 1,200 bytes', rx:'client', packets:[
+   {name:'1-RTT packets', note:'packet numbers 10 to 27 · one per datagram',
+    frames:[['STREAM','id 0 · offset 0 · 1,169 bytes'],['STREAM','id 0 · offset 1,169 · 1,168 bytes'],['STREAM','id 0 · offset 2,337 · 1,168 bytes'],
+            ['STREAM','… 15 more, up to offset 19,853']]}],
+  steps:['Decrypts each packet independently. Packets may arrive in any order because each one carries its own number and each STREAM frame its own offset.',
+         'Places each frame\'s bytes at its offset in stream 0\'s receive buffer and releases the contiguous prefix to HTTP/3.',
+         'The first 3,617 bytes are an HTTP/3 HEADERS frame. Decoded: <code>:status: 200</code>, <code>content-type: text/html; charset=utf-8</code> and about 30 more fields.',
+         'What follows is DATA. The body begins <code>&lt;!DOCTYPE html&gt;&lt;html lang="en" class="font-stk-bureau-sans"&gt;</code>.',
+         'If one of these packets were lost, later bytes would wait, but only on stream 0. Other streams would keep flowing.']},
+ {dir:'c2s', title:'Acknowledgements, then close', size:'46 bytes each, then 45 bytes', rx:'server', packets:[
+   {name:'1-RTT packets', note:'packet numbers 1 to 24 · 46 bytes each', frames:[['ACK','every packet received so far, one ACK per incoming packet']]},
+   {name:'1-RTT packet', note:'packet number 25 · 45 bytes', frames:[['CONNECTION_CLOSE','error code 0x100, which HTTP/3 defines as "no error"']]}],
+  steps:['On each ACK, marks those packets as delivered, frees the stream data it was holding for retransmission, and grows its congestion window so it can send faster.',
+         'Had an ACK shown a gap, the server would resend the missing STREAM bytes in a new packet with a new number. The stream offset, not the packet number, tells the client where they belong.',
+         'The demo stops after 16 KB of body and sends CONNECTION_CLOSE. The server drops all state for the connection. A browser would keep it open for more requests.']}
+];
+document.getElementById('flow').innerHTML=FLOW.map(d=>`<div class="dg ${d.dir}">
+  <div class="dg-head"><h3>${d.title}</h3><span><b>${d.dir==='c2s'?'client → server':'server → client'}</b> · UDP 443 · ${d.size}</span></div>
+  ${d.packets.map(p=>`<div class="pk"><div class="pk-name">${p.name} <small>${p.note}</small></div>
+    ${p.bytes?`<div class="bytes">${p.bytes.map(([b,l],i)=>chip('by',fieldKey(p.bytes,i),b,l)).join('')}</div>`:''}
+    ${p.wire?`<div class="wire"><small>same bytes as sent, after encryption and header protection (first 32)</small>${p.wire}</div>`:''}
+    <div class="frames">${p.frames.map(([f,l])=>chip('seg enc'+(f==='STREAM'?' h3':''),f,f,l)).join('')}</div><div class="doc" hidden></div></div>`).join('')}
+  <div class="rx"><strong>What the ${d.rx} does with it</strong><ol>${d.steps.map(s=>`<li>${s}</li>`).join('')}</ol></div></div>`).join('');
+document.getElementById('flow').addEventListener('click',e=>{
+  const b=e.target.closest('.chip'); if(!b) return;
+  const pk=b.closest('.pk'), doc=pk.querySelector('.doc'), was=b.getAttribute('aria-expanded')==='true';
+  pk.querySelectorAll('.chip').forEach(c=>c.setAttribute('aria-expanded','false'));
+  if(was){ doc.hidden=true; return; }
+  const d=DOCS[b.dataset.doc];
+  b.setAttribute('aria-expanded','true');
+  const h=H3DOCS[b.dataset.h3];
+  doc.innerHTML=`<h4>${d.t}</h4><div class="doc-size">${d.size}</div>${d.body}`+
+    (h?`<div class="h3doc"><h4>Inside this frame, HTTP/3: ${h.t}</h4>${h.body}</div>`:'');
+  doc.hidden=false;
+});
+{ const first=document.querySelector('#flow .chip[data-doc="cid"]'); if(first) first.click(); }
+
+/* ---------- code ---------- */
+function showCode(srcId,preId,btnId){
+  const code=document.getElementById(preId), src=document.getElementById(srcId).textContent;
+  code.textContent=src;
+  document.getElementById(btnId).onclick=async e=>{
+    const b=e.currentTarget;
+    try{ await navigator.clipboard.writeText(src); b.textContent='Copied'; }
+    catch{ const r=document.createRange(); r.selectNodeContents(code); const s=getSelection(); s.removeAllRanges(); s.addRange(r); b.textContent='Selected'; }
+    setTimeout(()=>b.textContent='Copy',1500);
+  };
+}
+showCode('src','code','copy');
+showCode('src2','code2','copy2');
+</script>

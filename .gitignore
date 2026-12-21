@@ -1,0 +1,7 @@
+# Rust build output
+target/
+
+# Your server's address and anything holding the proxy password
+deploy/config.env
+client.yaml
+*.log
